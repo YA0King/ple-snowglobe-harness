@@ -76,7 +76,7 @@ jobs:
     strategy:
       fail-fast: false
       # 并发上限：压模型/judge 端点限流风险；要改须在重跑定版前改。
-      max-parallel: 10
+      max-parallel: 1
       matrix:
         task:
           # 以下 29 个 id 逐字抄自本地 ple-kit/eval/dev_set.yaml 的
