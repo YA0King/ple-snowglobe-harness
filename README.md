@@ -1,6 +1,6 @@
 # ple-snowglobe-harness: Pi on gpt-oss-120b
 
-A working entry for the Physical-Engineering’s Last Exam harness competition: the [Pi](https://github.com/badlogic/pi-mono) coding agent calling `google-cloud/gpt-oss-120b` (local dev reruns route the same model name to a Groq-hosted openai/gpt-oss-120b backend; evaluation uses the Google-sponsored endpoint).
+A working entry for the Physical-Engineering’s Last Exam harness competition: the [Pi](https://github.com/badlogic/pi-mono) coding agent calling `google-cloud/gpt-oss-120b` (local dev reruns route the same model name to an NVIDIA NIM-hosted openai/gpt-oss-120b backend (build.nvidia.com free tier); evaluation uses the Google-sponsored endpoint).
 
 ## Use it
 
