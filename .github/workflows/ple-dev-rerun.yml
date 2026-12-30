@@ -12,8 +12,10 @@
 # 密钥只引用 repo Secrets 名称，本文件不含任何真实值：
 #   HF_TOKEN            必填。gated 数据集下载（eval/run.py 读 HF_TOKEN，
 #                       HUGGING_FACE_HUB_TOKEN 为其备选名，这里只用前者）。
-#   GROQ_API_KEY        必填。job 内 LiteLLM 把声明名 gpt-oss-120b 路由到
-#                       Groq 托管的同一模型 openai/gpt-oss-120b（免费档）；
+#   NVIDIA_API_KEY      必填。job 内 LiteLLM 把声明名 gpt-oss-120b 路由到
+#                       NVIDIA NIM 托管的同一模型 openai/gpt-oss-120b
+#                       （build.nvidia.com 免费档，integrate.api.nvidia.com）；
+#                       Groq 注册被 signup_blocked 挡下后改走此后端；
 #                       MODEL_PROXY_URL/KEY 由 workflow 本地生成，不设 Secrets。
 #   MODEL_API_KEY       仅当 submission.yaml 改为 openai-compatible/*
 #                       变体时必填（该变体只跑本地、竞赛不收，见 runbook）。
@@ -159,22 +161,24 @@ jobs:
             exit 1
           }
 
-      - name: Start LiteLLM same-model proxy (gpt-oss-120b via Groq free tier)
+      - name: Start LiteLLM same-model proxy (gpt-oss-120b via NVIDIA NIM free tier)
         env:
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
         run: |
-          if [ -z "${GROQ_API_KEY:-}" ]; then echo "::error::缺少 repo Secret GROQ_API_KEY"; exit 1; fi
+          if [ -z "${NVIDIA_API_KEY:-}" ]; then echo "::error::缺少 repo Secret NVIDIA_API_KEY"; exit 1; fi
           uv tool install 'litellm[proxy]'
           cat > "$RUNNER_TEMP/litellm.yaml" <<'YAML'
           model_list:
             - model_name: gpt-oss-120b
               litellm_params:
-                model: groq/openai/gpt-oss-120b
-                api_key: os.environ/GROQ_API_KEY
+                model: openai/openai/gpt-oss-120b
+                api_base: https://integrate.api.nvidia.com/v1
+                api_key: os.environ/NVIDIA_API_KEY
             - model_name: gpt-oss-120b-judge
               litellm_params:
-                model: groq/openai/gpt-oss-120b
-                api_key: os.environ/GROQ_API_KEY
+                model: openai/openai/gpt-oss-120b
+                api_base: https://integrate.api.nvidia.com/v1
+                api_key: os.environ/NVIDIA_API_KEY
           general_settings:
             master_key: ple-local-proxy
           YAML
