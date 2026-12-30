@@ -1,0 +1,9 @@
+# Local files: the kit builds what git tracks plus the untracked files git does not ignore, so keep these out.
+# Public-repo route: .env must never be committed (google-cloud model needs no key in repo).
+.venv/
+__pycache__/
+*.pyc
+runs/
+node_modules/
+.env
+ple-upload/
