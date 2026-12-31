@@ -33,7 +33,10 @@ custom `model` provider with `UNKNOWN_MODEL` limits.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import re
+import time
 import os
 import pathlib
 import shutil
@@ -97,7 +100,13 @@ path (correct format and skeleton, best current content), before optional
 polish and before external-system bookkeeping. Keep every deliverable valid
 at all times thereafter: build replacements in a scratch file and move them
 into place, so being stopped at any moment still leaves a gradable file.
-Keep scratch work out of deliverable folders and archives. As soon as the
+Keep scratch work out of deliverable folders and archives. If any
+deliverable is an archive (e.g. a .zip at an exact path), create that
+archive itself in this first draft pass -- a valid, non-empty zip holding
+the current draft files at the required layout -- and re-create it after
+every material change to its contents; loose component files next to a
+missing archive score nothing. Never end a turn while a required archive
+is missing or empty: package the best files you have first. As soon as the
 first versions exist, run checkpoint 2 of the consistency audit: compare
 each claims-ledger value across the report, calculation tables, and script
 output, and fix disagreements at the authoritative source, then propagate
@@ -161,8 +170,12 @@ beats a perfect fragment.
 
 7. Self-check before finishing. Re-read the instruction against your
 inventory and verify, by opening or listing the actual files: every
-deliverable exists at the exact path with the exact name; archives contain
-exactly the required entries at the required level; documents and
+deliverable exists at the exact path with the exact name (list it with
+ls -l and check the size is non-zero); archives exist, are non-empty, and
+contain exactly the required entries at the required level (list the
+archive contents, e.g. unzip -l, and confirm every required entry is
+present and non-empty -- if the archive is missing or empty, package the
+existing deliverable files into it immediately, before anything else); documents and
 workbooks open, required sheets/columns/fields are present, formulas are
 live where the template had them, and no placeholder, bracket, or TODO
 remains; code deliverables run from a clean state the way the instruction
@@ -447,7 +460,11 @@ class Run:
       await self.on_event(event)
 
 
-def second_pass_prompt(session: taskbridge.Session, rescue: bool) -> str:
+def second_pass_prompt(
+    session: taskbridge.Session,
+    rescue: bool,
+    missing_archives: list[str] | None = None,
+) -> str:
   """Builds the stdin prompt for a verification or rescue Pi pass.
 
   The new Pi session has no memory of the first pass, so it gets the
@@ -509,9 +526,24 @@ def second_pass_prompt(session: taskbridge.Session, rescue: bool) -> str:
       " 'fix' a deliverable for violating a recommendation or a rule"
       " whose conditions do not hold."
   )
+  archive_first = ""
+  if missing_archives:
+    archive_first = (
+        " URGENT, before anything else: a disk check by the harness"
+        " found these required archive deliverables missing or empty: "
+        + ", ".join(missing_archives)
+        + ". Your FIRST tool calls must list those paths (ls -l) and the"
+        " surrounding output folders; if component deliverable files"
+        " already exist, package them into the archive at the exact"
+        " required path and layout immediately (before improving any"
+        " content), then list the archive contents (unzip -l) and"
+        " confirm it exists and is non-empty. Only then continue with"
+        " the rest of this pass, re-packaging after any content change"
+        " and re-verifying the archive before you finish."
+    )
   previous = session.final_message.strip()[:4000] or "(none)"
   return (
-      f"{lead}\n\n{discipline}\n\nDo not trust the previous summary;"
+      f"{lead}{archive_first}\n\n{discipline}\n\nDo not trust the previous summary;"
       " verify against the files and systems themselves. Finish with a"
       " concise summary: each deliverable and its exact path, key"
       " results and decisions, the evidence for every file you changed"
@@ -520,6 +552,132 @@ def second_pass_prompt(session: taskbridge.Session, rescue: bool) -> str:
       f"--- previous pass summary ---\n{previous}\n\n"
       f"--- original instruction ---\n{session.instruction}"
   )
+
+
+_ARCHIVE_PATH_RE = re.compile(r"(?<![\w./-])((?:/[\w.\-+]+)+\.zip|(?:[\w.\-+]+/)+[\w.\-+]+\.zip|[\w.\-+]+\.zip)")
+
+
+def archive_deliverables(instruction: str) -> list[str]:
+  """Extracts .zip deliverable paths named in the instruction (generic).
+
+  Only paths that look like deliverables are kept: absolute paths, or
+  relative paths under an output-like folder. Deduplicated, order kept.
+  """
+  out: list[str] = []
+  for m in _ARCHIVE_PATH_RE.finditer(instruction or ""):
+    path = m.group(1).rstrip(".")
+    if path in out:
+      continue
+    if path.startswith("/") or "/" in path:
+      out.append(path)
+  return out[:8]
+
+
+def _container_script(script: str) -> str:
+  """Wraps a python script for `bash -c` in the task container."""
+  blob = base64.b64encode(script.encode()).decode()
+  return f"python3 -c \"import base64;exec(base64.b64decode('{blob}'))\""
+
+
+
+
+def probe_script(paths: list[str], workdir: str) -> str:
+  """Script reporting which archive paths are missing/empty/invalid."""
+  return (
+      "import json,os,zipfile\n"
+      f"paths={paths!r}\nworkdir={workdir!r}\n"
+      "bad=[]\n"
+      "for p in paths:\n"
+      " q=p if os.path.isabs(p) else os.path.join(workdir,p)\n"
+      " ok=False\n"
+      " try:\n"
+      "  ok=os.path.getsize(q)>0 and zipfile.is_zipfile(q) and len(zipfile.ZipFile(q).namelist())>0\n"
+      " except Exception:\n  ok=False\n"
+      " if not ok: bad.append(p)\n"
+      "print(json.dumps(bad))\n"
+  )
+
+
+def package_script(zip_path: str, workdir: str, since_epoch: float) -> str:
+  """Deterministic fallback: zip recent deliverable files into zip_path.
+
+  Candidates are files modified since the task started, found in the
+  archive's parent folder or a sibling staging folder (output/out/build/
+  dist) -- never task inputs (older mtime) and never the archive itself.
+  Entries are stored at the top level by basename (first writer wins).
+  Prints a JSON summary; creates nothing when no candidate exists.
+  """
+  return (
+      "import json,os,zipfile\n"
+      f"zp={zip_path!r}\nworkdir={workdir!r}\nsince={since_epoch!r}\n"
+      "q=zp if os.path.isabs(zp) else os.path.join(workdir,zp)\n"
+      "parent=os.path.dirname(q) or workdir\n"
+      "roots=[parent]+[os.path.join(os.path.dirname(parent),d) for d in ('output','out','build','dist')]+[os.path.join(workdir,d) for d in ('output','out')]\n"
+      "seen=set(); cands=[]\n"
+      "for root in roots:\n"
+      " if not os.path.isdir(root): continue\n"
+      " for base,dirs,files in os.walk(root):\n"
+      "  dirs[:]=[d for d in dirs if not d.startswith('.') and d not in ('__pycache__','node_modules')]\n"
+      "  if os.path.relpath(base,root).count(os.sep)>=2: dirs[:]=[]\n"
+      "  for f in files:\n"
+      "   fp=os.path.join(base,f)\n"
+      "   if os.path.abspath(fp)==os.path.abspath(q) or f.endswith('.zip'): continue\n"
+      "   try:\n"
+      "    if os.path.getmtime(fp)<since-120 or os.path.getsize(fp)==0: continue\n"
+      "   except OSError: continue\n"
+      "   if f in seen: continue\n"
+      "   seen.add(f); cands.append(fp)\n"
+      "if not cands:\n print(json.dumps({'packaged':[],'zip':zp})); raise SystemExit\n"
+      "os.makedirs(parent,exist_ok=True)\n"
+      "tmp=q+'.tmp-pack'\n"
+      "with zipfile.ZipFile(tmp,'w',zipfile.ZIP_DEFLATED) as z:\n"
+      " for fp in sorted(cands): z.write(fp,os.path.basename(fp))\n"
+      "os.replace(tmp,q)\n"
+      "print(json.dumps({'packaged':sorted(os.path.basename(c) for c in cands),'zip':zp,'size':os.path.getsize(q)}))\n"
+  )
+
+
+async def _exec_json(session: Any, script: str) -> Any:
+  """Runs a container script via session.exec; None on any failure."""
+  exec_fn = getattr(session, "exec", None)
+  if exec_fn is None:
+    return None
+  try:
+    result = await exec_fn(_container_script(script), timeout_sec=120)
+  except Exception:  # fallback must never crash the task
+    return None
+  for line in reversed(str(result.get("output") or "").strip().splitlines()):
+    try:
+      return json.loads(line)
+    except ValueError:
+      continue
+  return None
+
+
+async def missing_archives(session: Any, paths: list[str]) -> list[str]:
+  """Disk evidence: archive deliverables missing/empty/invalid."""
+  if not paths:
+    return []
+  bad = await _exec_json(session, probe_script(paths, session.workdir))
+  return bad if isinstance(bad, list) else []
+
+
+async def package_missing_archives(
+    session: Any, paths: list[str], since_epoch: float
+) -> list[dict[str, Any]]:
+  """Last-resort deterministic packaging for still-missing archives."""
+  done = []
+  for path in await missing_archives(session, paths):
+    summary = await _exec_json(
+        session, package_script(path, session.workdir, since_epoch)
+    )
+    if isinstance(summary, dict) and summary.get("packaged"):
+      done.append(summary)
+      await session.log(
+          f"harness: packaged {summary['packaged']} into {path} "
+          f"({summary.get('size')} bytes) as empty-deliverable fallback"
+      )
+  return done
 
 
 async def solve(session: taskbridge.Session) -> str:
@@ -542,6 +700,8 @@ async def solve(session: taskbridge.Session) -> str:
   Raises:
     RuntimeError: If Pi exits before the model produces any assistant reply.
   """
+  started_epoch = time.time()
+  archives = archive_deliverables(session.instruction)
   with tempfile.TemporaryDirectory(
       prefix="pi-",
       dir=os.environ.get("HOME") or None,
@@ -623,7 +783,12 @@ async def solve(session: taskbridge.Session) -> str:
         )
 
       left = session.time_left()
+      # Disk evidence beats the final-message text: a confident summary
+      # with a missing archive deliverable is a rescue, not a verify.
+      missing = await missing_archives(session, archives)
       decision = second_pass_decision(session.final_message, left, budget)
+      if missing and (left is None or left > RESCUE_MIN_LEFT_SEC):
+        decision = "rescue"
       if decision is not None:
         # Missing deliverables are the worst outcome, so a rescue pass
         # gets all remaining time but the usual reserve for `done`; a
@@ -639,7 +804,7 @@ async def solve(session: taskbridge.Session) -> str:
             f" pass ({'unknown' if left is None else f'{left:.0f}'} s left)"
         )
         run2, done2 = await run_pass(
-            second_pass_prompt(session, decision == "rescue"),
+            second_pass_prompt(session, decision == "rescue", missing),
             commit=False,
             stop_before=stop_before,
         )
@@ -655,6 +820,18 @@ async def solve(session: taskbridge.Session) -> str:
               "pi: second pass did not finish cleanly;"
               " keeping first summary"
           )
+  # Deterministic last resort: never hand back an empty deliverable
+  # when component files exist on disk but were never packaged.
+  try:
+    packaged = await package_missing_archives(session, archives, started_epoch)
+  except Exception:  # packaging must never lose the summary
+    packaged = []
+  if packaged and not looks_like_narration(session.final_message):
+    session.final_message += (
+        "\n\n(harness fallback packaged existing deliverable files into "
+        + ", ".join(str(p.get("zip")) for p in packaged)
+        + " after the agent pass left the archive missing.)"
+    )
   if looks_like_narration(session.final_message):
     # Never hand the graders mid-work narration as the summary.
     return (
