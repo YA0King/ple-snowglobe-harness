@@ -169,12 +169,10 @@ jobs:
               litellm_params:
                 model: openai/gpt-oss-120b
                 api_base: https://oai.endpoints.kepler.ai.cloud.ovh.net/v1
-                api_key: anonymous
             - model_name: gpt-oss-120b-judge
               litellm_params:
                 model: openai/gpt-oss-120b
                 api_base: https://oai.endpoints.kepler.ai.cloud.ovh.net/v1
-                api_key: anonymous
           general_settings:
             master_key: ple-local-proxy
           YAML
