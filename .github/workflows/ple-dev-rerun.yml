@@ -66,12 +66,38 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      tasks: ${{ steps.plan.outputs.tasks }}
+    steps:
+      - id: plan
+        env:
+          ONLY_TASK: ${{ inputs.only_task }}
+          TASK_SET: ${{ inputs.task_set }}
+        run: |
+          python3 - <<'PYEOF'
+          import json, os
+          all_tasks=['data-hall-mep-routing', 'fire-test-validation-memo', 'data-hall-mep-routing-offset', 'eor-review-corrections', 'foundation-strategy', 'landscape-sheet-revision', 'data-center-site-model', 'engineers-estimate-check', 'footing-settlement-verification', 'solar-supplemental-review', 'solar-witness-test-package', 'frame-extension-method', 'fire-solve-convergence', 'les-mesh-resolution', 'mv-conveyance-study', 'data-hall-device-takeoff', 'division-26-specifications', 'heat-rejection-life-cycle-cost', 'cooling-water-flush-plan', 'wind-diaphragm-shear', 'seismic-diaphragm-shear', 'roof-deck-design', 'fill-compaction-acceptance', 'shoring-design-verification', 'emergency-spillway-check', 'pre-application-capacity-response', 'permission-to-operate-memo', 'backfeed-energization-reply', 'lv-cable-sizing']
+          subset12=['foundation-strategy', 'footing-settlement-verification', 'frame-extension-method', 'solar-witness-test-package', 'solar-supplemental-review', 'lv-cable-sizing', 'data-hall-mep-routing', 'cooling-water-flush-plan', 'fire-test-validation-memo', 'roof-deck-design', 'eor-review-corrections', 'seismic-diaphragm-shear']
+          only=os.environ.get("ONLY_TASK","").strip()
+          if only:
+              assert only in all_tasks, f"unknown task {only}"
+              tasks=[only]
+          elif os.environ.get("TASK_SET")=="subset12":
+              tasks=subset12
+          else:
+              tasks=all_tasks
+          with open(os.environ["GITHUB_OUTPUT"],"a") as f:
+              f.write("tasks="+json.dumps(tasks)+"\n")
+          print(tasks)
+          PYEOF
   dev:
+    needs: plan
     name: dev (${{ matrix.task }})
     # only_task 非空：只跑该题；task_set=subset12：只跑预注册 12 题；其余 job skipped。
     # subset12 名单与 subset12/subset12.json 逐字一致（test_analyze_paired.py 守卫）；
     # 两侧逗号分隔防子串误配（如 data-hall-mep-routing 是 -offset 的前缀）。
-    if: ${{ (inputs.only_task != '' && inputs.only_task == matrix.task) || (inputs.only_task == '' && (inputs.task_set == 'all' || contains(',foundation-strategy,footing-settlement-verification,frame-extension-method,solar-witness-test-package,solar-supplemental-review,lv-cable-sizing,data-hall-mep-routing,cooling-water-flush-plan,fire-test-validation-memo,roof-deck-design,eor-review-corrections,seismic-diaphragm-shear,', format(',{0},', matrix.task)))) }}
     runs-on: ubuntu-24.04
     # 硬上限 350 分钟，给构建/上传留余量（GitHub 单 job 上限 6 小时）。
     # 注意：dev_set.yaml 每题 time_limit_min=360，慢题本身就可能顶破
@@ -82,39 +108,7 @@ jobs:
       # 并发上限：压模型/judge 端点限流风险；要改须在重跑定版前改。
       max-parallel: 1
       matrix:
-        task:
-          # 以下 29 个 id 逐字抄自本地 ple-kit/eval/dev_set.yaml 的
-          # tasks[].id（2026-12-30 对账：29 个、无重复、与现有
-          # artifacts/manifest.json 的 tasks 键集完全一致）。
-          - data-hall-mep-routing
-          - fire-test-validation-memo
-          - data-hall-mep-routing-offset
-          - eor-review-corrections
-          - foundation-strategy
-          - landscape-sheet-revision
-          - data-center-site-model
-          - engineers-estimate-check
-          - footing-settlement-verification
-          - solar-supplemental-review
-          - solar-witness-test-package
-          - frame-extension-method
-          - fire-solve-convergence
-          - les-mesh-resolution
-          - mv-conveyance-study
-          - data-hall-device-takeoff
-          - division-26-specifications
-          - heat-rejection-life-cycle-cost
-          - cooling-water-flush-plan
-          - wind-diaphragm-shear
-          - seismic-diaphragm-shear
-          - roof-deck-design
-          - fill-compaction-acceptance
-          - shoring-design-verification
-          - emergency-spillway-check
-          - pre-application-capacity-response
-          - permission-to-operate-memo
-          - backfeed-energization-reply
-          - lv-cable-sizing
+        task: ${{ fromJson(needs.plan.outputs.tasks) }}
     env:
       TASK: ${{ matrix.task }}
       # ple-kit 固定到本地已核实的 commit，避免上游更新使 dev_set.yaml
