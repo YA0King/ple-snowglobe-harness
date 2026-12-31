@@ -74,7 +74,10 @@ container, whose working directory is {workdir}; it has no internet access.
 Your total time budget is {budget}. There is no user to ask: never stall on
 a question, never end a turn with a plan or narration ("let me check...",
 "now I will...") while work remains -- make the next tool call instead. Your
-only final reply is the summary described at the end.
+only final reply is the summary described at the end. Your first
+response must be a tool call, not text: a reply that claims
+completion without any tool call has done nothing, because only
+tool calls read or write the task container.
 
 1. Inventory before acting. Read the whole instruction first, then list every
 deliverable: exact path, filename, format, and any required structure
@@ -201,6 +204,10 @@ VERIFY_MIN_LEFT_SEC = 1500
 VERIFY_MIN_LEFT_FRACTION = 0.2
 VERIFY_CAP_SEC = 2700
 RESCUE_MIN_LEFT_SEC = 600
+# A pass with zero tool calls did nothing at all, however confident its
+# final message sounds; rescue it even on short tasks (e.g. a 600 s smoke
+# task, where RESCUE_MIN_LEFT_SEC can never be met).
+ZERO_TOOL_RESCUE_MIN_LEFT_SEC = 150
 # Openers that mark a short assistant message as mid-work narration rather
 # than a final summary.
 _NARRATION_OPENERS = (
@@ -232,7 +239,10 @@ def looks_like_narration(text: str) -> bool:
 
 
 def second_pass_decision(
-    final_message: str, left: float | None, budget: Any
+    final_message: str,
+    left: float | None,
+    budget: Any,
+    tool_calls: int | None = None,
 ) -> str | None:
   """Decides whether a second pass runs, and which kind.
 
@@ -253,6 +263,12 @@ def second_pass_decision(
   Returns:
     `"rescue"`, `"verify"`, or None.
   """
+  if tool_calls == 0 and (
+      left is None or left > ZERO_TOOL_RESCUE_MIN_LEFT_SEC
+  ):
+    # Disk evidence of the strongest kind: no tool call means no file was
+    # read, written, or checked, so a completion claim is certainly false.
+    return "rescue"
   if looks_like_narration(final_message) and (
       left is None or left > RESCUE_MIN_LEFT_SEC
   ):
@@ -401,6 +417,7 @@ class Run:
       self, session: taskbridge.Session, model: str, commit: bool = True
   ):
     self.session, self.model, self.replies = session, model, 0
+    self.tool_calls = 0
     self.commit = commit
     self.last_text = ""
 
@@ -440,6 +457,7 @@ class Run:
           cache_read_tokens=u.get("cacheRead", 0),
       )
     elif kind == "tool_execution_start":
+      self.tool_calls += 1
       await self.session.log(
           f"pi: {event.get('toolName')} {json.dumps(event.get('args'))[:300]}"
       )
@@ -464,6 +482,7 @@ def second_pass_prompt(
     session: taskbridge.Session,
     rescue: bool,
     missing_archives: list[str] | None = None,
+    zero_tool_calls: bool = False,
 ) -> str:
   """Builds the stdin prompt for a verification or rescue Pi pass.
 
@@ -526,6 +545,15 @@ def second_pass_prompt(
       " 'fix' a deliverable for violating a recommendation or a rule"
       " whose conditions do not hold."
   )
+  zero_tool = ""
+  if zero_tool_calls:
+    zero_tool = (
+        " URGENT: the previous pass made ZERO tool calls, so it read,"
+        " wrote, and checked nothing; any claim in its summary that work"
+        " was completed is false. Your FIRST response must be a tool"
+        " call (list the working directory, then create the required"
+        " deliverables), not a text reply."
+    )
   archive_first = ""
   if missing_archives:
     archive_first = (
@@ -543,7 +571,7 @@ def second_pass_prompt(
     )
   previous = session.final_message.strip()[:4000] or "(none)"
   return (
-      f"{lead}{archive_first}\n\n{discipline}\n\nDo not trust the previous summary;"
+      f"{lead}{zero_tool}{archive_first}\n\n{discipline}\n\nDo not trust the previous summary;"
       " verify against the files and systems themselves. Finish with a"
       " concise summary: each deliverable and its exact path, key"
       " results and decisions, the evidence for every file you changed"
@@ -786,7 +814,9 @@ async def solve(session: taskbridge.Session) -> str:
       # Disk evidence beats the final-message text: a confident summary
       # with a missing archive deliverable is a rescue, not a verify.
       missing = await missing_archives(session, archives)
-      decision = second_pass_decision(session.final_message, left, budget)
+      decision = second_pass_decision(
+          session.final_message, left, budget, tool_calls=run.tool_calls
+      )
       if missing and (left is None or left > RESCUE_MIN_LEFT_SEC):
         decision = "rescue"
       if decision is not None:
@@ -804,11 +834,26 @@ async def solve(session: taskbridge.Session) -> str:
             f" pass ({'unknown' if left is None else f'{left:.0f}'} s left)"
         )
         run2, done2 = await run_pass(
-            second_pass_prompt(session, decision == "rescue", missing),
+            second_pass_prompt(
+                session,
+                decision == "rescue",
+                missing,
+                zero_tool_calls=run.tool_calls == 0,
+            ),
             commit=False,
             stop_before=stop_before,
         )
-        if (
+        if run.tool_calls == 0 and run2.tool_calls == 0:
+          # Two passes, no tool call in either: nothing was done, and a
+          # confident summary must not be handed back as `done`. Raising
+          # lets the evaluator treat the task as not started / failed
+          # instead of grading an empty deliverable set as a completion.
+          raise RuntimeError(
+              "pi made no tool calls in two passes; the model answered"
+              " with text only and no deliverable was created:"
+              f" {run2.last_text[:300]!r}"
+          )
+        elif (
             run2.replies
             and not done2.stopped
             and run2.last_text
@@ -820,6 +865,11 @@ async def solve(session: taskbridge.Session) -> str:
               "pi: second pass did not finish cleanly;"
               " keeping first summary"
           )
+      elif run.tool_calls == 0:
+        raise RuntimeError(
+            "pi made no tool calls and no time remained for a rescue"
+            f" pass; no deliverable was created: {run.last_text[:300]!r}"
+        )
   # Deterministic last resort: never hand back an empty deliverable
   # when component files exist on disk but were never packaged.
   try:
