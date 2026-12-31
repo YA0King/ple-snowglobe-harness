@@ -12,9 +12,10 @@
 # 密钥只引用 repo Secrets 名称，本文件不含任何真实值：
 #   HF_TOKEN            必填。gated 数据集下载（eval/run.py 读 HF_TOKEN，
 #                       HUGGING_FACE_HUB_TOKEN 为其备选名，这里只用前者）。
-#   VAAYA_API_KEY   必填。job 内 LiteLLM 把声明名 gpt-oss-120b 路由到
-#                       Vaaya 托管的同一模型 openai/gpt-oss-120b:free
-#                       （免费档 200K tokens/天、30 请求/分、不绑卡；须连接 90 天以上 GitHub 账号领 key，免费模型不在中国大陆提供、GitHub Actions runner 在境外）；
+#   （OVH 版无模型 key）job 内 LiteLLM 把声明名 gpt-oss-120b 经本地剥头代理
+#                       路由到 OVHcloud AI Endpoints 匿名档同一模型 gpt-oss-120b
+#                       （免注册免绑卡、2 RPM/IP/模型；OVH 校验 Authorization，
+#                       占位 Bearer 必 403，故代理转发时删除该头并串行限速）；
 #                       Groq 注册被 signup_blocked、NVIDIA 建 key 卡手机号
 #                       验证、Cloudflare 注册卡 Turnstile、Regolo 注册要
 #                       出生日期后改走此后端；
@@ -158,21 +159,70 @@ jobs:
           }
 
       - name: Start LiteLLM same-model proxy (gpt-oss-120b via OVHcloud anonymous free tier)
-        env:
-          VAAYA_API_KEY: ${{ secrets.VAAYA_API_KEY }}
         run: |
-          if [ -z "${VAAYA_API_KEY:-}" ]; then echo "::error::缺少 repo Secret VAAYA_API_KEY"; exit 1; fi
+          # OVH 匿名档校验 Authorization：任何占位 Bearer 都 403，必须完全不发该头；
+          # LiteLLM openai provider 又强制 api_key（删了报 Missing credentials）。
+          # 解法：LiteLLM 用本地占位 key 打 127.0.0.1:4001 剥头代理，代理转发 OVH 时
+          # 删除 Authorization，并按匿名档 2 RPM/IP/模型串行限速（间隔 31s）。
+          cat > "$RUNNER_TEMP/ovh_strip_proxy.py" <<'PYEOF'
+          import http.client, http.server, ssl, threading, time
+          UPSTREAM = "oai.endpoints.kepler.ai.cloud.ovh.net"
+          lock = threading.Lock()
+          last_start = [0.0]
+          class H(http.server.BaseHTTPRequestHandler):
+              protocol_version = "HTTP/1.1"
+              def log_message(self, *a): pass
+              def _handle(self):
+                  length = int(self.headers.get("Content-Length") or 0)
+                  body = self.rfile.read(length) if length else None
+                  headers = {k: v for k, v in self.headers.items()
+                             if k.lower() not in ("authorization", "host", "content-length", "connection")}
+                  if body is not None:
+                      headers["Content-Length"] = str(len(body))
+                  with lock:
+                      wait = 31.0 - (time.time() - last_start[0])
+                      if wait > 0:
+                          time.sleep(wait)
+                      last_start[0] = time.time()
+                      conn = http.client.HTTPSConnection(UPSTREAM, timeout=1800,
+                                                         context=ssl.create_default_context())
+                      try:
+                          conn.request(self.command, self.path, body=body, headers=headers)
+                          resp = conn.getresponse()
+                          self.send_response(resp.status, resp.reason)
+                          for k, v in resp.getheaders():
+                              if k.lower() not in ("content-length", "transfer-encoding", "connection"):
+                                  self.send_header(k, v)
+                          self.send_header("Transfer-Encoding", "chunked")
+                          self.end_headers()
+                          while True:
+                              chunk = resp.read1(65536)
+                              if not chunk:
+                                  break
+                              self.wfile.write(b"%X\r\n" % len(chunk) + chunk + b"\r\n")
+                              self.wfile.flush()
+                          self.wfile.write(b"0\r\n\r\n")
+                          self.wfile.flush()
+                      finally:
+                          conn.close()
+              do_GET = _handle
+              do_POST = _handle
+          http.server.ThreadingHTTPServer(("127.0.0.1", 4001), H).serve_forever()
+          PYEOF
+          nohup python3 "$RUNNER_TEMP/ovh_strip_proxy.py" > "$RUNNER_TEMP/ovh-strip.log" 2>&1 &
           uv tool install 'litellm[proxy]'
           cat > "$RUNNER_TEMP/litellm.yaml" <<'YAML'
           model_list:
             - model_name: gpt-oss-120b
               litellm_params:
                 model: openai/gpt-oss-120b
-                api_base: https://oai.endpoints.kepler.ai.cloud.ovh.net/v1
+                api_base: http://127.0.0.1:4001/v1
+                api_key: dummy-local-stripped-before-ovh
             - model_name: gpt-oss-120b-judge
               litellm_params:
                 model: openai/gpt-oss-120b
-                api_base: https://oai.endpoints.kepler.ai.cloud.ovh.net/v1
+                api_base: http://127.0.0.1:4001/v1
+                api_key: dummy-local-stripped-before-ovh
           general_settings:
             master_key: ple-local-proxy
           YAML
