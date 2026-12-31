@@ -12,10 +12,12 @@
 # 密钥只引用 repo Secrets 名称，本文件不含任何真实值：
 #   HF_TOKEN            必填。gated 数据集下载（eval/run.py 读 HF_TOKEN，
 #                       HUGGING_FACE_HUB_TOKEN 为其备选名，这里只用前者）。
-#   NVIDIA_API_KEY      必填。job 内 LiteLLM 把声明名 gpt-oss-120b 路由到
-#                       NVIDIA NIM 托管的同一模型 openai/gpt-oss-120b
-#                       （build.nvidia.com 免费档，integrate.api.nvidia.com）；
-#                       Groq 注册被 signup_blocked 挡下后改走此后端；
+#   VAAYA_API_KEY   必填。job 内 LiteLLM 把声明名 gpt-oss-120b 路由到
+#                       Vaaya 托管的同一模型 openai/gpt-oss-120b:free
+#                       （免费档 200K tokens/天、30 请求/分、不绑卡；须连接 90 天以上 GitHub 账号领 key，免费模型不在中国大陆提供、GitHub Actions runner 在境外）；
+#                       Groq 注册被 signup_blocked、NVIDIA 建 key 卡手机号
+#                       验证、Cloudflare 注册卡 Turnstile、Regolo 注册要
+#                       出生日期后改走此后端；
 #                       MODEL_PROXY_URL/KEY 由 workflow 本地生成，不设 Secrets。
 #   MODEL_API_KEY       仅当 submission.yaml 改为 openai-compatible/*
 #                       变体时必填（该变体只跑本地、竞赛不收，见 runbook）。
@@ -161,24 +163,24 @@ jobs:
             exit 1
           }
 
-      - name: Start LiteLLM same-model proxy (gpt-oss-120b via NVIDIA NIM free tier)
+      - name: Start LiteLLM same-model proxy (gpt-oss-120b via Vaaya free tier)
         env:
-          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          VAAYA_API_KEY: ${{ secrets.VAAYA_API_KEY }}
         run: |
-          if [ -z "${NVIDIA_API_KEY:-}" ]; then echo "::error::缺少 repo Secret NVIDIA_API_KEY"; exit 1; fi
+          if [ -z "${VAAYA_API_KEY:-}" ]; then echo "::error::缺少 repo Secret VAAYA_API_KEY"; exit 1; fi
           uv tool install 'litellm[proxy]'
           cat > "$RUNNER_TEMP/litellm.yaml" <<'YAML'
           model_list:
             - model_name: gpt-oss-120b
               litellm_params:
-                model: openai/openai/gpt-oss-120b
-                api_base: https://integrate.api.nvidia.com/v1
-                api_key: os.environ/NVIDIA_API_KEY
+                model: openai/openai/gpt-oss-120b:free
+                api_base: https://vaaya.ai/api/llm/v1
+                api_key: os.environ/VAAYA_API_KEY
             - model_name: gpt-oss-120b-judge
               litellm_params:
-                model: openai/openai/gpt-oss-120b
-                api_base: https://integrate.api.nvidia.com/v1
-                api_key: os.environ/NVIDIA_API_KEY
+                model: openai/openai/gpt-oss-120b:free
+                api_base: https://vaaya.ai/api/llm/v1
+                api_key: os.environ/VAAYA_API_KEY
           general_settings:
             master_key: ple-local-proxy
           YAML
