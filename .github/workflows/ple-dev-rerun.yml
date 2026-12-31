@@ -163,7 +163,7 @@ jobs:
           # OVH 匿名档校验 Authorization：任何占位 Bearer 都 403，必须完全不发该头；
           # LiteLLM openai provider 又强制 api_key（删了报 Missing credentials）。
           # 解法：LiteLLM 用本地占位 key 打 127.0.0.1:4001 剥头代理，代理转发 OVH 时
-          # 删除 Authorization，并按匿名档 2 RPM/IP/模型串行限速（间隔 31s）。
+          # 删除 Authorization，并串行限速（间隔 65s；429 自动退避重试 65/130/260s、最多 5 次）。
           cat > "$RUNNER_TEMP/ovh_strip_proxy.py" <<'PYEOF'
           import http.client, http.server, ssl, threading, time
           UPSTREAM = "oai.endpoints.kepler.ai.cloud.ovh.net"
@@ -180,31 +180,45 @@ jobs:
                   if body is not None:
                       headers["Content-Length"] = str(len(body))
                   with lock:
-                      wait = 31.0 - (time.time() - last_start[0])
-                      if wait > 0:
-                          time.sleep(wait)
-                      last_start[0] = time.time()
-                      conn = http.client.HTTPSConnection(UPSTREAM, timeout=1800,
-                                                         context=ssl.create_default_context())
-                      try:
-                          conn.request(self.command, self.path, body=body, headers=headers)
-                          resp = conn.getresponse()
-                          self.send_response(resp.status, resp.reason)
-                          for k, v in resp.getheaders():
-                              if k.lower() not in ("content-length", "transfer-encoding", "connection"):
-                                  self.send_header(k, v)
-                          self.send_header("Transfer-Encoding", "chunked")
-                          self.end_headers()
-                          while True:
-                              chunk = resp.read1(65536)
-                              if not chunk:
-                                  break
-                              self.wfile.write(b"%X\r\n" % len(chunk) + chunk + b"\r\n")
+                      backoffs = [65.0, 130.0, 260.0, 260.0]
+                      for attempt in range(5):
+                          wait = 65.0 - (time.time() - last_start[0])
+                          if wait > 0:
+                              time.sleep(wait)
+                          last_start[0] = time.time()
+                          conn = http.client.HTTPSConnection(UPSTREAM, timeout=1800,
+                                                             context=ssl.create_default_context())
+                          try:
+                              conn.request(self.command, self.path, body=body, headers=headers)
+                              resp = conn.getresponse()
+                              if resp.status == 429 and attempt < 4:
+                                  resp.read()
+                                  retry_after = resp.getheader("Retry-After")
+                                  delay = backoffs[attempt]
+                                  try:
+                                      delay = max(delay, float(retry_after))
+                                  except (TypeError, ValueError):
+                                      pass
+                                  print(f"OVH 429 attempt {attempt + 1}/5, retry in {delay:.0f}s", flush=True)
+                                  time.sleep(delay)
+                                  continue
+                              self.send_response(resp.status, resp.reason)
+                              for k, v in resp.getheaders():
+                                  if k.lower() not in ("content-length", "transfer-encoding", "connection"):
+                                      self.send_header(k, v)
+                              self.send_header("Transfer-Encoding", "chunked")
+                              self.end_headers()
+                              while True:
+                                  chunk = resp.read1(65536)
+                                  if not chunk:
+                                      break
+                                  self.wfile.write(b"%X\r\n" % len(chunk) + chunk + b"\r\n")
+                                  self.wfile.flush()
+                              self.wfile.write(b"0\r\n\r\n")
                               self.wfile.flush()
-                          self.wfile.write(b"0\r\n\r\n")
-                          self.wfile.flush()
-                      finally:
-                          conn.close()
+                              break
+                          finally:
+                              conn.close()
               do_GET = _handle
               do_POST = _handle
           http.server.ThreadingHTTPServer(("127.0.0.1", 4001), H).serve_forever()
