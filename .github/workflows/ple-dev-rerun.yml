@@ -157,7 +157,7 @@ jobs:
             exit 1
           }
 
-      - name: Start LiteLLM same-model proxy (gpt-oss-120b via Vaaya free tier)
+      - name: Start LiteLLM same-model proxy (gpt-oss-120b via OVHcloud anonymous free tier)
         env:
           VAAYA_API_KEY: ${{ secrets.VAAYA_API_KEY }}
         run: |
@@ -167,13 +167,13 @@ jobs:
           model_list:
             - model_name: gpt-oss-120b
               litellm_params:
-                model: openai/openai/gpt-oss-120b:free
-                api_base: https://vaaya.ai/api/llm/v1
+                model: openai/gpt-oss-120b
+                api_base: https://oai.endpoints.kepler.ai.cloud.ovh.net/v1
                 api_key: os.environ/VAAYA_API_KEY
             - model_name: gpt-oss-120b-judge
               litellm_params:
-                model: openai/openai/gpt-oss-120b:free
-                api_base: https://vaaya.ai/api/llm/v1
+                model: openai/gpt-oss-120b
+                api_base: https://oai.endpoints.kepler.ai.cloud.ovh.net/v1
                 api_key: os.environ/VAAYA_API_KEY
           general_settings:
             master_key: ple-local-proxy
