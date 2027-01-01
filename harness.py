@@ -59,7 +59,7 @@ THINKING = "high"  # gpt-oss-120b: sponsored default is high; max is a Claude le
 STOP_BEFORE_SEC = 600
 # While pi runs, checkpoint-package archive deliverables this often, so
 # a hard kill at the deadline still leaves a valid archive on disk.
-CHECKPOINT_INTERVAL_SEC = 600
+CHECKPOINT_INTERVAL_SEC = 300
 CATALOG_TIMEOUT_SEC = 30
 # Request features the Google Cloud route for Claude refuses. pi leaves them
 # out, and the Anthropic API works without them too.
@@ -209,7 +209,7 @@ make it accurate and complete, not a progress report."""
 VERIFY_MIN_LEFT_SEC = 1500
 VERIFY_MIN_LEFT_FRACTION = 0.2
 VERIFY_CAP_SEC = 2700
-RESCUE_MIN_LEFT_SEC = 600
+RESCUE_MIN_LEFT_SEC = 1500  # STOP_BEFORE (600) + a usable rescue window; a rescue starting inside the reserve eats it (time_share caps reserve at half of left)
 # A pass with zero tool calls did nothing at all, however confident its
 # final message sounds; rescue it even on short tasks (e.g. a 600 s smoke
 # task, where RESCUE_MIN_LEFT_SEC can never be met).
@@ -602,7 +602,7 @@ def archive_deliverables(instruction: str) -> list[str]:
     path = m.group(1).rstrip(".")
     if path in out:
       continue
-    if path.startswith("/") or "/" in path:
+    if path.startswith("/") or "/" in path or path in ("submission.zip", "deliverable.zip", "output.zip"):
       out.append(path)
   return out[:8]
 
@@ -646,13 +646,13 @@ def package_script(zip_path: str, workdir: str, since_epoch: float) -> str:
       f"zp={zip_path!r}\nworkdir={workdir!r}\nsince={since_epoch!r}\n"
       "q=zp if os.path.isabs(zp) else os.path.join(workdir,zp)\n"
       "parent=os.path.dirname(q) or workdir\n"
-      "roots=[parent]+[os.path.join(os.path.dirname(parent),d) for d in ('output','out','build','dist')]+[os.path.join(workdir,d) for d in ('output','out')]\n"
+      "roots=[parent,os.path.dirname(parent)]+[os.path.join(os.path.dirname(parent),d) for d in ('output','out','build','dist')]+[os.path.join(workdir,d) for d in ('output','out')]\n"
       "seen=set(); cands=[]\n"
       "for root in roots:\n"
       " if not os.path.isdir(root): continue\n"
       " for base,dirs,files in os.walk(root):\n"
       "  dirs[:]=[d for d in dirs if not d.startswith('.') and d not in ('__pycache__','node_modules')]\n"
-      "  if os.path.relpath(base,root).count(os.sep)>=2: dirs[:]=[]\n"
+      "  if os.path.relpath(base,root).count(os.sep)>=3: dirs[:]=[]\n"
       "  for f in files:\n"
       "   fp=os.path.join(base,f)\n"
       "   if os.path.abspath(fp)==os.path.abspath(q) or f.endswith('.zip'): continue\n"
@@ -665,7 +665,9 @@ def package_script(zip_path: str, workdir: str, since_epoch: float) -> str:
       "os.makedirs(parent,exist_ok=True)\n"
       "tmp=q+'.tmp-pack'\n"
       "with zipfile.ZipFile(tmp,'w',zipfile.ZIP_DEFLATED) as z:\n"
-      " for fp in sorted(cands): z.write(fp,os.path.basename(fp))\n"
+      " for fp in sorted(cands):\n"
+      "  try: z.write(fp,os.path.basename(fp))\n"
+      "  except OSError: pass\n"
       "os.replace(tmp,q)\n"
       "print(json.dumps({'packaged':sorted(os.path.basename(c) for c in cands),'zip':zp,'size':os.path.getsize(q)}))\n"
   )
@@ -676,8 +678,12 @@ async def _exec_json(session: Any, script: str) -> Any:
   exec_fn = getattr(session, "exec", None)
   if exec_fn is None:
     return None
+  left = session.time_left() if hasattr(session, "time_left") else None
+  if left is not None and left < 20:
+    return None
+  timeout = 120 if left is None else max(5, min(120, int(left - 15)))
   try:
-    result = await exec_fn(_container_script(script), timeout_sec=120)
+    result = await exec_fn(_container_script(script), timeout_sec=timeout)
   except Exception:  # fallback must never crash the task
     return None
   for line in reversed(str(result.get("output") or "").strip().splitlines()):
@@ -820,13 +826,18 @@ async def solve(session: taskbridge.Session) -> str:
       checkpoint = (
           asyncio.create_task(checkpoint_loop()) if archives else None
       )
-      try:
-        run, done = await run_pass(
-            session.instruction, commit=True, stop_before=STOP_BEFORE_SEC
-        )
-      finally:
-        if checkpoint is not None:
-          checkpoint.cancel()
+      early_packaged: list[dict[str, Any]] = []
+      run, done = await run_pass(
+          session.instruction, commit=True, stop_before=STOP_BEFORE_SEC
+      )
+      if True:
+        # Package inside the reserve, before any second-pass decision:
+        # a rescue must never be triggered by an archive we can build
+        # deterministically right now, and must never eat the reserve.
+        try:
+          early_packaged.extend(await package_missing_archives(session, archives, started_epoch))
+        except Exception:
+          pass
       if not run.replies:
         # No model output at all: raising lets the evaluator treat the
         # task as not started and retry it, which an internal retry
@@ -891,23 +902,27 @@ async def solve(session: taskbridge.Session) -> str:
               "pi: second pass did not finish cleanly;"
               " keeping first summary"
           )
-      elif run.tool_calls == 0:
+      elif run.tool_calls == 0 and (left is None or left > STOP_BEFORE_SEC):
         raise RuntimeError(
             "pi made no tool calls and no time remained for a rescue"
             f" pass; no deliverable was created: {run.last_text[:300]!r}"
         )
-  # Deterministic last resort: never hand back an empty deliverable
-  # when component files exist on disk but were never packaged.
-  try:
-    packaged = await package_missing_archives(session, archives, started_epoch)
-  except Exception:  # packaging must never lose the summary
-    packaged = []
-  if packaged and not looks_like_narration(session.final_message):
-    session.final_message += (
-        "\n\n(harness fallback packaged existing deliverable files into "
-        + ", ".join(str(p.get("zip")) for p in packaged)
-        + " after the agent pass left the archive missing.)"
-    )
+      if checkpoint is not None:
+        checkpoint.cancel()
+      # Final packaging inside the Relay/session, still in reserve.
+      try:
+        packaged = await package_missing_archives(
+            session, archives, started_epoch
+        )
+      except Exception:
+        packaged = []
+      packaged = early_packaged + packaged
+      if packaged and not looks_like_narration(session.final_message):
+        session.final_message += (
+            "\n\n(harness fallback packaged existing deliverable files into "
+            + ", ".join(str(p.get("zip")) for p in packaged)
+            + " after the agent pass left the archive missing.)"
+        )
   if looks_like_narration(session.final_message):
     # Never hand the graders mid-work narration as the summary.
     return (

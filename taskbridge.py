@@ -1402,7 +1402,7 @@ def positive_int(value: Any, default: int, cap: int | None = None) -> int:
 
 
 def time_share(
-    left: float | None, reserve: float, fraction: float = 0.25
+    left: float | None, reserve: float, fraction: float = 0.5
 ) -> float | None:
   """Computes how much of `left` seconds to spend while reserving `reserve`.
 
