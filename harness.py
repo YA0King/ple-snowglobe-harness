@@ -51,9 +51,15 @@ HERE = pathlib.Path(__file__).resolve().parent
 PI = shutil.which("pi") or str(HERE / "node_modules" / ".bin" / "pi")
 # pi's --thinking level: off, minimal, low, medium, high, xhigh or max
 THINKING = "high"  # gpt-oss-120b: sponsored default is high; max is a Claude level
-# stop pi this long before the deadline (less on short tasks) so its answer
-# arrives
-STOP_BEFORE_SEC = 90
+# Stop pi this long before the deadline. 90 s proved too little on the
+# OVH dev route (runs 22/23: pi stopped at 4448 s, then the archive probe
+# + packaging fallback could not finish before the evaluator deadline,
+# so solve() was killed and artifacts came back empty). 600 s leaves
+# room for probe, deterministic packaging and the final summary.
+STOP_BEFORE_SEC = 600
+# While pi runs, checkpoint-package archive deliverables this often, so
+# a hard kill at the deadline still leaves a valid archive on disk.
+CHECKPOINT_INTERVAL_SEC = 600
 CATALOG_TIMEOUT_SEC = 30
 # Request features the Google Cloud route for Claude refuses. pi leaves them
 # out, and the Anthropic API works without them too.
@@ -691,11 +697,11 @@ async def missing_archives(session: Any, paths: list[str]) -> list[str]:
 
 
 async def package_missing_archives(
-    session: Any, paths: list[str], since_epoch: float
+    session: Any, paths: list[str], since_epoch: float, force: bool = False
 ) -> list[dict[str, Any]]:
-  """Last-resort deterministic packaging for still-missing archives."""
+  """Deterministic packaging for missing (or, if force, stale) archives."""
   done = []
-  for path in await missing_archives(session, paths):
+  for path in (paths if force else await missing_archives(session, paths)):
     summary = await _exec_json(
         session, package_script(path, session.workdir, since_epoch)
     )
@@ -798,9 +804,29 @@ async def solve(session: taskbridge.Session) -> str:
         )
         return run, done
 
-      run, done = await run_pass(
-          session.instruction, commit=True, stop_before=STOP_BEFORE_SEC
+      async def checkpoint_loop() -> None:
+        # Stage-deliver: keep a valid archive on disk throughout the
+        # pass, not only after it. Packaging is atomic (tmp + replace)
+        # and never raises into the pass.
+        while True:
+          await asyncio.sleep(CHECKPOINT_INTERVAL_SEC)
+          try:
+            await package_missing_archives(
+                session, archives, started_epoch, force=True
+            )
+          except Exception:
+            pass
+
+      checkpoint = (
+          asyncio.create_task(checkpoint_loop()) if archives else None
       )
+      try:
+        run, done = await run_pass(
+            session.instruction, commit=True, stop_before=STOP_BEFORE_SEC
+        )
+      finally:
+        if checkpoint is not None:
+          checkpoint.cancel()
       if not run.replies:
         # No model output at all: raising lets the evaluator treat the
         # task as not started and retry it, which an internal retry
