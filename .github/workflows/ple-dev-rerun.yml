@@ -13,7 +13,7 @@
 #   HF_TOKEN            必填。gated 数据集下载（eval/run.py 读 HF_TOKEN，
 #                       HUGGING_FACE_HUB_TOKEN 为其备选名，这里只用前者）。
 #   OVH anonymous: job 内 LiteLLM 把声明名 gpt-oss-120b 路由到
-#                       OVHcloud AI Endpoints 匿名档同一模型 gpt-oss-120b（无 key，剥 Authorization，65s 间隔）
+#                       OVHcloud AI Endpoints 匿名档同一模型 gpt-oss-120b（无 key，剥 Authorization，32s 间隔(2RPM)）
 #                       （免费档 200K tokens/天、30 请求/分、不绑卡；须连接 90 天以上 GitHub 账号领 key，免费模型不在中国大陆提供、GitHub Actions runner 在境外）；
 #                       Groq 注册被 signup_blocked、NVIDIA 建 key 卡手机号
 #                       验证、Cloudflare 注册卡 Turnstile、Regolo 注册要
@@ -52,9 +52,9 @@ name: PLE dev rerun (one task per job)
         type: choice
         options: ["all", "subset12"]
       run_kit_check:
-        description: "每 job 先跑 kit check（构建+冒烟）。同 commit 已验过才考虑关。"
+        description: "每 job 先跑 kit check。OVH 匿名档默认关：kit model probe 150s/发与限流间隔叠加超时（run21），Preflight tool-call probe 已替代连通性验证，eval 本身含构建。"
         required: false
-        default: true
+        default: false
         type: boolean
 
 permissions:
@@ -162,7 +162,7 @@ jobs:
           uv tool install 'litellm[proxy]'
           cat > "$RUNNER_TEMP/ovh_strip_proxy.py" <<'PYEOF'
           # OVH anonymous lane: no Authorization header allowed (dummy bearer -> 403),
-          # 2 RPM/IP/model. Strip auth, serialize, enforce 65s spacing, retry 429.
+          # 2 RPM/IP/model. Strip auth, serialize, enforce 32s spacing (2 RPM), retry 429.
           import http.server, urllib.request, urllib.error, time, threading
           UP="https://oai.endpoints.kepler.ai.cloud.ovh.net"
           lock=threading.Lock(); last=[0.0]
@@ -170,22 +170,25 @@ jobs:
               def log_message(self,*a): pass
               def _go(self):
                   body=self.rfile.read(int(self.headers.get('Content-Length') or 0)) if self.command=='POST' else None
+                  if body and b'max_completion_tokens' in body:
+                      body=body.replace(b'max_completion_tokens',b'max_tokens')
                   with lock:
                       for attempt in range(8):
-                          wait=65-(time.time()-last[0])
+                          wait=32-(time.time()-last[0])
                           if wait>0: time.sleep(wait)
+                          last[0]=time.time()
                           req=urllib.request.Request(UP+self.path,data=body,method=self.command,headers={'Content-Type':'application/json'})
                           try:
                               with urllib.request.urlopen(req,timeout=900) as r:
                                   data=r.read(); code=r.status; ctype=r.headers.get('Content-Type','application/json')
-                              last[0]=time.time(); break
+                              break
                           except urllib.error.HTTPError as e:
-                              data=e.read(); code=e.code; ctype='application/json'; last[0]=time.time()
+                              data=e.read(); code=e.code; ctype='application/json'
                               if code==429 and attempt<7:
                                   print(f"ovh 429 retry {attempt+1}",flush=True); time.sleep(65); continue
                               break
                           except Exception as e:
-                              data=(b'{"error":"ovh upstream: '+str(e).encode()+b'"}'); code=502; ctype='application/json'; last[0]=time.time(); break
+                              data=(b'{"error":"ovh upstream: '+str(e).encode()+b'"}'); code=502; ctype='application/json'; break
                   self.send_response(code); self.send_header('Content-Type',ctype); self.send_header('Content-Length',str(len(data))); self.end_headers(); self.wfile.write(data)
               do_GET=_go; do_POST=_go
           http.server.ThreadingHTTPServer(('127.0.0.1',4001),H).serve_forever()
@@ -209,7 +212,7 @@ jobs:
             num_retries: 0
             timeout: 1800
           YAML
-          nohup litellm --config "$RUNNER_TEMP/litellm.yaml" --port 4000 > "$RUNNER_TEMP/litellm.log" 2>&1 &
+          nohup litellm --config "$RUNNER_TEMP/litellm.yaml" --host 0.0.0.0 --port 4000 > "$RUNNER_TEMP/litellm.log" 2>&1 &
           for i in $(seq 1 60); do curl -sf http://localhost:4000/health/liveliness && break; sleep 2; done
           curl -sf http://localhost:4000/health/liveliness || { tail -50 "$RUNNER_TEMP/litellm.log"; exit 1; }
 
