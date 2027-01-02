@@ -13,7 +13,7 @@
 #   HF_TOKEN            必填。gated 数据集下载（eval/run.py 读 HF_TOKEN，
 #                       HUGGING_FACE_HUB_TOKEN 为其备选名，这里只用前者）。
 #   OVH anonymous: job 内 LiteLLM 把声明名 gpt-oss-120b 路由到
-#                       OVHcloud AI Endpoints 匿名档同一模型 gpt-oss-120b（无 key，剥 Authorization，32s 间隔(2RPM)）
+#                       OVHcloud AI Endpoints 匿名档同一模型 gpt-oss-120b（无 key，剥 Authorization，60s 间隔+429 全局冷却门，run#29 降速）
 #                       （免费档 200K tokens/天、30 请求/分、不绑卡；须连接 90 天以上 GitHub 账号领 key，免费模型不在中国大陆提供、GitHub Actions runner 在境外）；
 #                       Groq 注册被 signup_blocked、NVIDIA 建 key 卡手机号
 #                       验证、Cloudflare 注册卡 Turnstile、Regolo 注册要
@@ -105,8 +105,10 @@ jobs:
     timeout-minutes: 350
     strategy:
       fail-fast: false
-      # 并发上限：压模型/judge 端点限流风险；要改须在重跑定版前改。
-      max-parallel: 6
+      # 并发上限：run#29 单题探针即全程 429（seq61 全 429），匿名档额度
+      # 疑为共享池而非纯 per-IP；6 job 并行只会互相打满。降到 2，墙钟变长
+      # 但每 job 350 分钟上限不变；only_task 探针不受此项影响。
+      max-parallel: 2
       matrix:
         task: ${{ fromJson(needs.plan.outputs.tasks) }}
     env:
@@ -161,20 +163,34 @@ jobs:
         run: |
           uv tool install 'litellm[proxy]'
           cat > "$RUNNER_TEMP/ovh_strip_proxy.py" <<'PYEOF'
-          # OVH anonymous lane: no Authorization header allowed (dummy bearer -> 403),
-          # 2 RPM/IP/model. Strip auth, serialize, enforce 32s spacing (2 RPM), retry 429.
-          # F1+F2 (2027-01-02, run#26: 5 failures all ~4449s hang fingerprint):
-          # reasoning_effort is FORCED to medium (setdefault let pi's explicit
-          # high through, so reasoning could eat the 6144 cap before any tool
-          # call); one logical request's proxy residence is bounded to
-          # 3 attempts x 240s upstream timeout + backoff OUTSIDE the lock
-          # (worst ~900s incl. spacing, vs ~5360s for the old 8x600s held-lock
-          # loop, which exceeded the ~5049s task budget and starved every
-          # queued retry); successful responses stream through chunked so the
-          # client sees bytes as they arrive instead of after a full r.read().
-          import http.server, urllib.request, urllib.error, time, threading
-          UP="https://oai.endpoints.kepler.ai.cloud.ovh.net"
+          # OVH anonymous lane: no Authorization header allowed (dummy bearer -> 403).
+          # Strip auth, serialize ALL chat requests through one lock, enforce
+          # 60s start-to-start spacing (1 RPM, half the nominal 2 RPM).
+          # F1+F2 (2027-01-02, run#26): reasoning_effort FORCED to medium;
+          # successful responses stream through chunked.
+          # Throttle fix (2027-01-02, run#29: seq61, every chat POST 429 with
+          # attempts=3 and 65s retry sleeps, zero model output): the old
+          # 3-attempt in-proxy retry multiplied with pi's own maxRetries=6,
+          # so one agent turn could hit upstream up to 21 times and keep the
+          # anonymous quota pinned at 429. Now: at most 2 upstream attempts
+          # per logical request; a 429 sets a GLOBAL cooldown gate
+          # (300s, doubling on consecutive 429s to a 900s cap, honoring a
+          # longer Retry-After) that every later chat request waits behind
+          # INSIDE the lock, so client-side retries queue locally instead of
+          # hitting upstream; only one request probes after each cooldown.
+          # GET /v1/models is cached after the first 200 and never consumes
+          # chat spacing/cooldown. Env overrides exist only for local stub
+          # tests; the workflow sets none of them.
+          import http.server, urllib.request, urllib.error, time, threading, os
+          UP=os.environ.get('OVH_UPSTREAM','https://oai.endpoints.kepler.ai.cloud.ovh.net')
+          SPACING=float(os.environ.get('OVH_SPACING_S','60'))
+          COOLDOWN_BASE=float(os.environ.get('OVH_COOLDOWN_S','300'))
+          COOLDOWN_CAP=float(os.environ.get('OVH_COOLDOWN_CAP_S','900'))
+          RETRY_SLEEP=float(os.environ.get('OVH_RETRY_SLEEP_S','20'))
+          PORT=int(os.environ.get('OVH_PROXY_PORT','4001'))
           lock=threading.Lock(); last=[0.0]; seq=[0]; seq_lock=threading.Lock()
+          cooldown_until=[0.0]; consec_429=[0]
+          models_cache=[None]; models_lock=threading.Lock()
           def _log(ev,**kw):
               # Observability only (run#28: 3x2400s zero-output, no log reached
               # the job log). Never log body/headers/keys: seq/method/path
@@ -198,15 +214,43 @@ jobs:
                           _d['reasoning_effort']='medium'
                           body=_j.dumps(_d).encode()
                       except Exception: pass
+                  if self.command=='GET' and path.endswith('/models'):
+                      # Cached after first 200: LiteLLM polls must not eat the
+                      # chat lane's spacing/cooldown budget (run#29 seq mix).
+                      with models_lock:
+                          if models_cache[0] is None:
+                              try:
+                                  req=urllib.request.Request(UP+self.path,method='GET',headers={'Content-Type':'application/json'})
+                                  with urllib.request.urlopen(req,timeout=60) as r:
+                                      models_cache[0]=(r.status,r.read())
+                              except urllib.error.HTTPError as e:
+                                  # Errors are not cached: next poll retries.
+                                  data=b'{"error":"ovh models upstream error"}'
+                                  _log('req_done',seq=myseq,attempts=1,status=e.code,bytes=len(data),elapsed_s=round(time.monotonic()-t0,1),models_cache='miss_error')
+                                  self.send_response(e.code); self.send_header('Content-Type','application/json'); self.send_header('Content-Length',str(len(data))); self.end_headers(); self.wfile.write(data); return
+                              except Exception as e:
+                                  data=b'{"error":"ovh models upstream unreachable"}'
+                                  _log('req_done',seq=myseq,attempts=1,status=502,bytes=len(data),elapsed_s=round(time.monotonic()-t0,1),models_cache='miss_exc',exc=type(e).__name__)
+                                  self.send_response(502); self.send_header('Content-Type','application/json'); self.send_header('Content-Length',str(len(data))); self.end_headers(); self.wfile.write(data); return
+                              hit='miss'
+                          else:
+                              hit='hit'
+                          code,data=models_cache[0]
+                      _log('req_done',seq=myseq,attempts=1,status=code,bytes=len(data),elapsed_s=round(time.monotonic()-t0,1),models_cache=hit)
+                      self.send_response(code); self.send_header('Content-Type','application/json'); self.send_header('Content-Length',str(len(data))); self.end_headers(); self.wfile.write(data); return
                   data=b'{"error":"ovh upstream: no attempt ran"}'; code=502; ctype='application/json'
-                  for attempt in range(3):
+                  for attempt in range(2):
                       retry_sleep=None; sent=False
                       a0=time.monotonic()
                       with lock:
-                          wait=32-(time.time()-last[0])
+                          # Gate INSIDE the lock: spacing AND 429 cooldown.
+                          # No other chat request can probe upstream while
+                          # this one waits out the cooldown.
+                          now=time.monotonic()
+                          wait=max(last[0]+SPACING-now,cooldown_until[0]-now,0.0)
                           if wait>0: time.sleep(wait)
-                          last[0]=time.time()
-                          _log('attempt_start',seq=myseq,attempt=attempt+1,spacing_wait_s=round(max(wait,0),1),queued_s=round(time.monotonic()-a0,1))
+                          last[0]=time.monotonic()
+                          _log('attempt_start',seq=myseq,attempt=attempt+1,gate_wait_s=round(wait,1),queued_s=round(time.monotonic()-a0,1),consec_429=consec_429[0])
                           req=urllib.request.Request(UP+self.path,data=body,method=self.command,headers={'Content-Type':'application/json'})
                           try:
                               with urllib.request.urlopen(req,timeout=240) as r:
@@ -221,14 +265,28 @@ jobs:
                                       nbytes+=len(chunk)
                                       self.wfile.write(b'%x\r\n'%len(chunk)+chunk+b'\r\n'); self.wfile.flush()
                                   self.wfile.write(b'0\r\n\r\n'); self.wfile.flush()
+                                  consec_429[0]=0; cooldown_until[0]=0.0
                                   _log('req_done',seq=myseq,attempt=attempt+1,status=code,first_byte_s=first,bytes=nbytes,elapsed_s=round(time.monotonic()-t0,1))
                               return
                           except urllib.error.HTTPError as e:
                               data=e.read(); code=e.code; ctype='application/json'
-                              _log('attempt_http_error',seq=myseq,attempt=attempt+1,status=code,elapsed_s=round(time.monotonic()-t0,1))
-                              if code in (429,500,502,503,504) and attempt<2:
-                                  print(f"ovh {code} retry {attempt+1}",flush=True)
-                                  retry_sleep=65 if code==429 else 20*(attempt+1)
+                              if code==429:
+                                  consec_429[0]+=1
+                                  cd=min(COOLDOWN_BASE*(2**(consec_429[0]-1)),COOLDOWN_CAP)
+                                  try: cd=max(cd,min(float(e.headers.get('Retry-After') or 0),COOLDOWN_CAP))
+                                  except Exception: pass
+                                  cooldown_until[0]=time.monotonic()+cd
+                                  _log('attempt_http_error',seq=myseq,attempt=attempt+1,status=code,elapsed_s=round(time.monotonic()-t0,1),cooldown_s=round(cd,1),consec_429=consec_429[0])
+                                  if attempt<1:
+                                      # No sleep here: the gate at the top of
+                                      # the next attempt enforces the cooldown
+                                      # for this AND every queued request.
+                                      retry_sleep=0
+                              else:
+                                  _log('attempt_http_error',seq=myseq,attempt=attempt+1,status=code,elapsed_s=round(time.monotonic()-t0,1))
+                                  if code in (500,502,503,504) and attempt<1:
+                                      print(f"ovh {code} retry {attempt+1}",flush=True)
+                                      retry_sleep=RETRY_SLEEP
                           except Exception as e:
                               _log('attempt_exc',seq=myseq,attempt=attempt+1,sent=int(sent),exc=type(e).__name__,elapsed_s=round(time.monotonic()-t0,1))
                               if sent:
@@ -236,9 +294,9 @@ jobs:
                                   # send a second response on this connection.
                                   print(f"ovh stream aborted: {e}",flush=True)
                                   self.close_connection=True; return
-                              if attempt<2:
+                              if attempt<1:
                                   print(f"ovh exc retry {attempt+1}: {e}",flush=True)
-                                  retry_sleep=20*(attempt+1)
+                                  retry_sleep=RETRY_SLEEP
                               else:
                                   data=(b'{"error":"ovh upstream: '+str(e).encode()+b'"}'); code=502; ctype='application/json'
                       if retry_sleep is not None:
@@ -248,7 +306,7 @@ jobs:
                   _log('req_done',seq=myseq,attempts=attempt+1,status=code,bytes=len(data),elapsed_s=round(time.monotonic()-t0,1))
                   self.send_response(code); self.send_header('Content-Type',ctype); self.send_header('Content-Length',str(len(data))); self.end_headers(); self.wfile.write(data)
               do_GET=_go; do_POST=_go
-          http.server.ThreadingHTTPServer(('127.0.0.1',4001),H).serve_forever()
+          http.server.ThreadingHTTPServer(('127.0.0.1',PORT),H).serve_forever()
           PYEOF
           nohup python3 "$RUNNER_TEMP/ovh_strip_proxy.py" > "$RUNNER_TEMP/ovh-proxy.log" 2>&1 &
           cat > "$RUNNER_TEMP/litellm.yaml" <<'YAML'
@@ -314,9 +372,11 @@ jobs:
           req = urllib.request.Request(base + "/chat/completions",
               json.dumps(body).encode(), hdr)
           try:
-              # 1000s > proxy worst case (~900s: 3 attempts x 240s + backoff),
-              # so a transient 429/5xx absorbed by the proxy does not fail
-              # preflight before the proxy's own retry budget runs out (F2).
+              # 1000s > proxy worst case for one cooldown cycle (429 +
+              # 300s cooldown gate + 240s upstream), so a transient 429
+              # absorbed by the proxy does not fail preflight early. A
+              # second consecutive 429 returns to preflight and fails the
+              # job fast instead of burning the eval budget (run#29).
               with urllib.request.urlopen(req, timeout=1000) as r:
                   out = json.load(r)
           except urllib.error.HTTPError as e:
