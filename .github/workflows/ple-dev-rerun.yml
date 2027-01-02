@@ -174,11 +174,20 @@ jobs:
           # client sees bytes as they arrive instead of after a full r.read().
           import http.server, urllib.request, urllib.error, time, threading
           UP="https://oai.endpoints.kepler.ai.cloud.ovh.net"
-          lock=threading.Lock(); last=[0.0]
+          lock=threading.Lock(); last=[0.0]; seq=[0]; seq_lock=threading.Lock()
+          def _log(ev,**kw):
+              # Observability only (run#28: 3x2400s zero-output, no log reached
+              # the job log). Never log body/headers/keys: seq/method/path
+              # (query stripped)/attempt/status/elapsed/bytes only.
+              print("ovh-proxy",time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),ev,
+                    ' '.join(f"{k}={v}" for k,v in kw.items()),flush=True)
           class H(http.server.BaseHTTPRequestHandler):
               protocol_version='HTTP/1.1'
               def log_message(self,*a): pass
               def _go(self):
+                  with seq_lock: seq[0]+=1; myseq=seq[0]
+                  t0=time.monotonic(); path=self.path.split('?')[0]
+                  _log('req_start',seq=myseq,method=self.command,path=path)
                   body=self.rfile.read(int(self.headers.get('Content-Length') or 0)) if self.command=='POST' else None
                   if body and b'max_completion_tokens' in body:
                       body=body.replace(b'max_completion_tokens',b'max_tokens')
@@ -192,29 +201,36 @@ jobs:
                   data=b'{"error":"ovh upstream: no attempt ran"}'; code=502; ctype='application/json'
                   for attempt in range(3):
                       retry_sleep=None; sent=False
+                      a0=time.monotonic()
                       with lock:
                           wait=32-(time.time()-last[0])
                           if wait>0: time.sleep(wait)
                           last[0]=time.time()
+                          _log('attempt_start',seq=myseq,attempt=attempt+1,spacing_wait_s=round(max(wait,0),1),queued_s=round(time.monotonic()-a0,1))
                           req=urllib.request.Request(UP+self.path,data=body,method=self.command,headers={'Content-Type':'application/json'})
                           try:
                               with urllib.request.urlopen(req,timeout=240) as r:
                                   code=r.status; ctype=r.headers.get('Content-Type','application/json')
                                   self.send_response(code); self.send_header('Content-Type',ctype)
                                   self.send_header('Transfer-Encoding','chunked'); self.end_headers()
-                                  sent=True
+                                  sent=True; nbytes=0; first=None
                                   while True:
                                       chunk=r.read1(65536)
                                       if not chunk: break
+                                      if first is None: first=round(time.monotonic()-a0,1)
+                                      nbytes+=len(chunk)
                                       self.wfile.write(b'%x\r\n'%len(chunk)+chunk+b'\r\n'); self.wfile.flush()
                                   self.wfile.write(b'0\r\n\r\n'); self.wfile.flush()
+                                  _log('req_done',seq=myseq,attempt=attempt+1,status=code,first_byte_s=first,bytes=nbytes,elapsed_s=round(time.monotonic()-t0,1))
                               return
                           except urllib.error.HTTPError as e:
                               data=e.read(); code=e.code; ctype='application/json'
+                              _log('attempt_http_error',seq=myseq,attempt=attempt+1,status=code,elapsed_s=round(time.monotonic()-t0,1))
                               if code in (429,500,502,503,504) and attempt<2:
                                   print(f"ovh {code} retry {attempt+1}",flush=True)
                                   retry_sleep=65 if code==429 else 20*(attempt+1)
                           except Exception as e:
+                              _log('attempt_exc',seq=myseq,attempt=attempt+1,sent=int(sent),exc=type(e).__name__,elapsed_s=round(time.monotonic()-t0,1))
                               if sent:
                                   # Partial stream already sent: cannot retry or
                                   # send a second response on this connection.
@@ -226,8 +242,10 @@ jobs:
                               else:
                                   data=(b'{"error":"ovh upstream: '+str(e).encode()+b'"}'); code=502; ctype='application/json'
                       if retry_sleep is not None:
+                          _log('retry_sleep',seq=myseq,attempt=attempt+1,sleep_s=retry_sleep)
                           time.sleep(retry_sleep); continue
                       break
+                  _log('req_done',seq=myseq,attempts=attempt+1,status=code,bytes=len(data),elapsed_s=round(time.monotonic()-t0,1))
                   self.send_response(code); self.send_header('Content-Type',ctype); self.send_header('Content-Length',str(len(data))); self.end_headers(); self.wfile.write(data)
               do_GET=_go; do_POST=_go
           http.server.ThreadingHTTPServer(('127.0.0.1',4001),H).serve_forever()
@@ -403,6 +421,52 @@ jobs:
             --out "$RUNNER_TEMP/runs/$TASK" \
             --no-export
           df -h /
+
+      # 可观测性（run#28 教训）：proxy/litellm/harbor/serve 日志此前只在
+      # runner 上、Eval 一结束即丢，三 attempt 各 2400s 零产出无法定性。
+      # 成功失败都 tail 有限行到 job stdout；脱敏 key 形串，绝不读
+      # local.env、绝不上传 attempt/tasks 本体（Stage upload 口径不变）。
+      - name: Dump redacted log tails (proxy/litellm/harbor/serve)
+        if: ${{ always() }}
+        run: |
+          python3 - <<'PYEOF'
+          import glob, os, re
+          rt = os.environ["RUNNER_TEMP"]; task = os.environ["TASK"]
+          pats = [
+              (r"(?i)(authorization\s*[:=]\s*)(?:bearer\s+)?\S+", r"\1[redacted]"),
+              (r"(?i)\bbearer\s+\S+", "bearer [redacted]"),
+              (r"\b(?:sk|hf|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_\-]{8,}", "[redacted-key]"),
+              (r"(?i)((?:api[_-]?key|master[_-]?key|access[_-]?token|token|auth|secret|password)\s*[:=]\s*)\S+", r"\1[redacted]"),
+              (r"ple-local-proxy|dummy-stripped-by-proxy", "[redacted-local]"),
+              (r"[A-Za-z0-9_\-]{48,}", "[redacted-long]"),
+          ]
+          def redact(line):
+              for pat, sub in pats:
+                  line = re.sub(pat, sub, line)
+              return line.rstrip()[:2000]
+          def dump(label, path, n):
+              print(f"===== {label}: {path} (tail {n}) =====", flush=True)
+              try:
+                  size = os.path.getsize(path)
+                  with open(path, "rb") as f:
+                      f.seek(max(0, size - 262144))
+                      lines = f.read().decode(errors="replace").splitlines()
+                  print(f"[size={size} bytes, showing last {min(n, len(lines))} of {len(lines)} lines in last 256KiB]", flush=True)
+                  for line in lines[-n:]:
+                      print(redact(line), flush=True)
+              except FileNotFoundError:
+                  print("[missing]", flush=True)
+              except Exception as e:
+                  print(f"[unreadable: {type(e).__name__}: {e}]", flush=True)
+          dump("ovh-proxy", f"{rt}/ovh-proxy.log", 300)
+          dump("litellm", f"{rt}/litellm.log", 200)
+          for path in sorted(glob.glob(f"{rt}/runs/{task}/attempt*/harbor.log")):
+              dump("harbor", path, 100)
+          for name in ("serve.log", "egress.log"):
+              for path in sorted(glob.glob(f"{rt}/runs/{task}/attempt*/jobs/dev/*__*/agent/{name}")):
+                  dump(name, path, 100)
+          print("===== log tails done =====", flush=True)
+          PYEOF
 
       - name: Stage upload (artifacts + results only, never env/attempt/tasks)
         if: ${{ always() }}
