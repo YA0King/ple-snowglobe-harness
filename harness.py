@@ -426,6 +426,11 @@ class Run:
     self.tool_calls = 0
     self.commit = commit
     self.last_text = ""
+    # Last model errorMessage (stopReason == "error"), kept so solve()'s
+    # RuntimeErrors carry it instead of it living only in the session log
+    # (F4 observability, 2027-01-02: run#26 failures had tokens=null and
+    # no replies/tool_calls fields, so the raise text is the evidence).
+    self.last_error = ""
 
   async def on_event(self, event: dict[str, Any]) -> None:
     """Processes a parsed JSON event from Pi, updating final message and usage.
@@ -449,6 +454,7 @@ class Run:
         ):
           self.session.final_message = self.last_text
       if message.get("stopReason") == "error":
+        self.last_error = str(message.get("errorMessage") or "")[:500]
         await self.session.log(
             f"pi: model error: {message.get('errorMessage')}"
         )
@@ -496,7 +502,56 @@ def second_pass_prompt(
   original instruction verbatim and the first pass's summary (which it is
   told not to trust). Generic audit instructions only; no task content is
   added by the harness itself.
+
+  Exception (F4, 2027-01-02): a zero-tool rescue gets a short, bounded
+  prompt instead. The old rescue prompt was longer than the first pass
+  (lead + discipline + 4000-char summary + full instruction), so if the
+  first pass died on request size or reasoning eating the output cap,
+  the rescue deterministically repeated the same death (run#26). The
+  short prompt only demands tool calls first (list the workdir, create
+  deliverable skeletons), drops the discipline block, truncates the
+  previous summary to 1000 chars, and bounds the instruction to a
+  head+tail excerpt (the deliverable spec usually sits at either end;
+  the agent must confirm exact paths from the files on disk). Total
+  prompt size is capped regardless of instruction length.
   """
+  if rescue and zero_tool_calls:
+    archive_note = ""
+    if missing_archives:
+      archive_note = (
+          " A disk check found these required archive deliverables"
+          " missing or empty: " + ", ".join(missing_archives)
+          + ". Package existing component files into each archive at"
+          " its exact required path as soon as they exist, and verify"
+          " with unzip -l."
+      )
+    previous = session.final_message.strip()[:1000] or "(none)"
+    instruction = session.instruction
+    if len(instruction) > 6500:
+      instruction = (
+          instruction[:5000]
+          + "\n[... instruction truncated by harness to keep this"
+          " rescue request small; confirm deliverable paths, formats"
+          " and required structure from the files on disk ...]\n"
+          + instruction[-1500:]
+      )
+    return (
+        "A previous agent pass on this task made ZERO tool calls, so it"
+        " read, wrote, and checked nothing; any claim in its summary"
+        " that work was completed is false. Your FIRST response must be"
+        " a tool call, not text: list the working directory (ls -la),"
+        " then immediately create skeleton files for every required"
+        " deliverable at its exact path so valid deliverables exist"
+        " early, and only then fill in the real content, verifying as"
+        " you go. Do not plan at length before acting and do not end a"
+        " turn with narration while work remains."
+        + archive_note
+        + "\n\nFinish with a concise summary: each deliverable and its"
+        " exact path, key results and decisions, checks you ran,"
+        " assumptions or open items.\n\n"
+        f"--- previous pass summary (untrusted, truncated) ---\n{previous}\n\n"
+        f"--- original instruction ---\n{instruction}"
+    )
   if rescue:
     lead = (
         "A previous agent pass on this task ended mid-work, possibly before"
@@ -808,6 +863,14 @@ async def solve(session: taskbridge.Session) -> str:
             stop_before_sec=stop_before,
             log_prefix="pi: ",
         )
+        # F4 observability: one line per pass so a dead attempt can be
+        # classified (hang vs error vs text-only) from the log alone.
+        await session.log(
+            f"pi: pass done code={done.code}"
+            f" stopped={getattr(done, 'stopped', None)}"
+            f" replies={run.replies} tool_calls={run.tool_calls}"
+            f" last_error={run.last_error!r}"
+        )
         return run, done
 
       async def checkpoint_loop() -> None:
@@ -843,7 +906,10 @@ async def solve(session: taskbridge.Session) -> str:
         # task as not started and retry it, which an internal retry
         # against a possibly broken endpoint would only delay.
         raise RuntimeError(
-            f"pi exited with {done.code} before the model answered:"
+            f"pi exited with {done.code} before the model answered"
+            f" (replies={run.replies} tool_calls={run.tool_calls}"
+            f" stopped={getattr(done, 'stopped', None)}"
+            f" last_error={run.last_error!r}):"
             f" {done.stderr[-2000:]}"
         )
 
@@ -887,7 +953,13 @@ async def solve(session: taskbridge.Session) -> str:
           # instead of grading an empty deliverable set as a completion.
           raise RuntimeError(
               "pi made no tool calls in two passes; the model answered"
-              " with text only and no deliverable was created:"
+              " with text only and no deliverable was created"
+              f" (pass1 replies={run.replies} tool_calls={run.tool_calls}"
+              f" last_error={run.last_error!r};"
+              f" pass2 replies={run2.replies}"
+              f" tool_calls={run2.tool_calls}"
+              f" stopped={getattr(done2, 'stopped', None)}"
+              f" last_error={run2.last_error!r}):"
               f" {run2.last_text[:300]!r}"
           )
         elif (
@@ -905,7 +977,11 @@ async def solve(session: taskbridge.Session) -> str:
       elif run.tool_calls == 0 and (left is None or left > STOP_BEFORE_SEC):
         raise RuntimeError(
             "pi made no tool calls and no time remained for a rescue"
-            f" pass; no deliverable was created: {run.last_text[:300]!r}"
+            " pass; no deliverable was created"
+            f" (replies={run.replies} tool_calls={run.tool_calls}"
+            f" stopped={getattr(done, 'stopped', None)}"
+            f" last_error={run.last_error!r}):"
+            f" {run.last_text[:300]!r}"
         )
       if checkpoint is not None:
         checkpoint.cancel()
